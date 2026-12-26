@@ -31,6 +31,7 @@ on:
           - star_sg350h
           - zte_f7005mv3
           - zte_g7615
+          - zte_f7005tv3
       packages:
         description: '附加软件包（空格或逗号分隔，如 luci-app-ttyd htop；前缀 - 表示关闭，如 -luci-app-upnp）'
         required: false
@@ -313,7 +314,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          ALLOWED="cmdc_hx5-9salite zte_zxslc-sr1010 zte_zxslc-sr1010-max star_sg350h zte_f7005mv3 zte_g7615"
+          ALLOWED="cmdc_hx5-9salite zte_zxslc-sr1010 zte_zxslc-sr1010-max star_sg350h zte_f7005mv3 zte_g7615 zte_f7005tv3"
           case " $ALLOWED " in
             *" $DEVICE "*) ;;
             *) echo "::error::未知机型 ${DEVICE}"; exit 1 ;;
