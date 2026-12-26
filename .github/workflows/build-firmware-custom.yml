@@ -1,5 +1,5 @@
 # ZWRT 定制编译：argon 主题替换 design、移除 wireguard、管理地址 172.11.11.1:8011
-# 只做一次事：检出 nKsyn/ZWRT -> 改包列表 -> 写默认值 -> 编译 -> 发 Release
+# 流程：检出 nKsyn/ZWRT -> 改包列表 -> 写入首次启动 uci-defaults -> 编译 -> 发 Release
 name: Build Firmware Custom
 run-name: ZWRT 定制 ${{ inputs.device }} by @${{ github.actor }}
 on:
@@ -65,32 +65,119 @@ jobs:
         run: |
           set -euo pipefail
           echo "===== 改动前 ====="
-          grep -rn 'luci-theme-design' target include 2>/dev/null || true
-          grep -rn 'wireguard' target include 2>/dev/null || true
-          # 1) 包列表里的 design 主题换成 argon（排除主题本体 package/fxfall/luci-theme-design）
-          grep -rl 'luci-theme-design' target include package \
-               --include='*.mk' --include='Makefile' --include='Config.in' 2>/dev/null \
-            | grep -v '/luci-theme-design/' \
-            | xargs -r sed -i 's/luci-theme-design/luci-theme-argon/g'
-          # 2) 从机型包列表里整行删掉 wireguard 三件套
-          for f in $(grep -rl 'kmod-wireguard\|wireguard-tools\|luci-proto-wireguard' target include \
-                       --include='*.mk' --include='Makefile' 2>/dev/null || true); do
-            echo "patch $f"
+          grep -rn 'luci-theme-design' target/linux include --include='*.mk' --include='Config.in' 2>/dev/null | head -20 || true
+          grep -rn 'wireguard' target/linux include --include='*.mk' --include='*.in' 2>/dev/null | head -20 || true
+
+          # 1) 默认包列表里的 design 主题换成 argon（跳过主题本体 package/fxfall/luci-theme-design）
+          mapfile -t theme_files < <(grep -rl 'luci-theme-design' target include package \
+              --include='*.mk' --include='Makefile' --include='Config.in' 2>/dev/null \
+              | grep -v '/luci-theme-design/' || true)
+          printf 'patch theme: %s\n' "${theme_files[@]}"
+          if [ "${#theme_files[@]}" -gt 0 ]; then
+            sed -i 's/luci-theme-design/luci-theme-argon/g' "${theme_files[@]}"
+          fi
+
+          # 2) 默认包列表（target/linux/zte/zx279133/target.mk 等）整行删掉 wireguard 三件套
+          mapfile -t wg_files < <(grep -rl 'kmod-wireguard\|wireguard-tools\|luci-proto-wireguard' target include \
+              --include='*.mk' --include='Makefile' 2>/dev/null || true)
+          for f in "${wg_files[@]}"; do
+            echo "patch wg list: $f"
             sed -i -E '/^[[:space:]]*(kmod-wireguard|wireguard-tools|luci-proto-wireguard)[[:space:]]*\\?[[:space:]]*$/d' "$f"
           done
+
+          # 3) image/Config.in 里的 select PACKAGE_*wireguard* 是强制选中，不注释掉 defconfig 会重新打开
+          sed -i -E '/^[[:space:]]*select PACKAGE_(kmod-wireguard|wireguard-tools|luci-proto-wireguard)([[:space:]]|$)/s/^[[:space:]]*/# /' \
+            target/linux/zte/image/Config.in
+
+          # 4) kmod-zte-fnoffload 的 DEPENDS 里有 +kmod-wireguard，会把它当依赖强制拉回，改掉
+          sed -i 's/ +kmod-wireguard//' package/kernel/linux/modules/zte.mk
+
           echo "===== 改动后 ====="
           grep -n 'luci-theme' target/linux/zte/image/pon-onus.mk || true
-          grep -rn 'wireguard' target include 2>/dev/null || true
+          echo "--- 残留 wireguard 引用（应只剩被注释的行）---"
+          grep -rn 'wireguard' target/linux/zte/image/Config.in target/linux/zte/zx279133/target.mk \
+            package/kernel/linux/modules/zte.mk | head -20 || true
 
-      - name: 写入定制默认值
+      - name: 写入首次启动默认值（uci-defaults）
+        env:
+          DEVICE: ${{ inputs.device }}
         run: |
           set -euo pipefail
           D=package/base-files/files/etc/uci-defaults
           mkdir -p "$D"
-          echo 'IyEvYmluL3NoCiMgWldSVCDlrprliLbpu5jorqTlgLzvvJpMQU4gMTcyLjExLjExLjEgKyBXZWIg56uv5Y+jIDgwMTEgKyDpu5jorqTkuLvpopggYXJnb24KdWNpIC1xIGJhdGNoIDw8LUVPVQoJc2V0IG5ldHdvcmsubGFuLmlwYWRkcj0nMTcyLjExLjExLjEnCglzZXQgbmV0d29yay5sYW4ubmV0bWFzaz0nMjU1LjI1NS4yNTUuMCcKCWRlbGV0ZSB1aHR0cGQubWFpbi5saXN0ZW5faHR0cAoJYWRkX2xpc3QgdWh0dHBkLm1haW4ubGlzdGVuX2h0dHA9JzAuMC4wLjA6ODAxMScKCWFkZF9saXN0IHVodHRwZC5tYWluLmxpc3Rlbl9odHRwPSdbOjpdOjgwMTEnCglzZXQgbHVjaS5tYWluLm1lZGlhdXJsYmFzZT0nL2x1Y2ktc3RhdGljL2FyZ29uJwoJc2V0IGx1Y2kubWFpbi5sYW5nPSd6aF9jbicKCWNvbW1pdCBuZXR3b3JrCgljb21taXQgdWh0dHBkCgljb21taXQgbHVjaQpFT1UKIyB1aHR0cGQg6YWN572u5bey55Sx5LiK6Z2i5YaZ5YWl77yM6YeN6L295Lul56uL5Y2z55Sf5pWI77yI5byA5py66Zi25q61IG5ldHdvcmsg55SxIHJjUyDlkK/liqjvvIkKWyAteCAvZXRjL2luaXQuZC91aHR0cGQgXSAmJiAvZXRjL2luaXQuZC91aHR0cGQgcmVzdGFydCA+L2Rldi9udWxsIDI+JjEKZXhpdCAwCg==' | base64 -d > "$D/99-zwrt-custom"
+          cat > "$D/99-zwrt-custom" <<'EOS'
+          #!/bin/sh
+          # ZWRT 定制默认值：LAN 172.11.11.1 + Web 8011 + argon 主题 + 定时重启 + CPU 定频 + PON 认证 + LAN 桥接口
+          # uci-defaults 在首次开机执行一次，执行成功后由系统自动从 /etc/uci-defaults 移除
+          BUILD_DEVICE="__DEVICE__"
+
+          # ---------- 1. 管理地址、Web 端口、主题、语言 ----------
+          uci -q batch <<-EOF
+          	set network.lan.ipaddr='172.11.11.1'
+          	set network.lan.netmask='255.255.255.0'
+          	delete uhttpd.main.listen_http
+          	add_list uhttpd.main.listen_http='0.0.0.0:8011'
+          	add_list uhttpd.main.listen_http='[::]:8011'
+          	set luci.main.mediaurlbase='/luci-static/argon'
+          	set luci.main.lang='zh_cn'
+          	commit network
+          	commit uhttpd
+          	commit luci
+          EOF
+
+          # ---------- 2. 定时重启（每天 00:11） ----------
+          arb=$(uci -q show autoreboot 2>/dev/null | sed -n "s/^autoreboot\.\([^.=]*\)=.*/\1/p" | head -n1)
+          [ -n "$arb" ] || arb=cfg016bf2
+          uci set autoreboot.$arb.enabled='1'
+          uci set autoreboot.$arb.minute='11'
+          uci commit autoreboot
+
+          # ---------- 3. CPU 定频 ----------
+          uci set cpufreq.cpufreq.governor0='performance'
+          uci set cpufreq.cpufreq.maxfreq0='1400000'
+          uci set cpufreq.global.set='1'
+          uci commit cpufreq
+
+          # ---------- 4. PON 认证（仅 CMCC 机型；电信机型保留原厂 PON 配置，首次开机后网页填 LOID） ----------
+          if [ "$BUILD_DEVICE" = "cmdc_hx5-9salite" ]; then
+            uci -q del pon.main.oam_operator
+            uci -q del pon.main.epon_auth_mode
+            uci -q del pon.main.ctc_oui
+            uci -q del pon.main.disable_enhanced_security
+            uci set pon.main.registration_id='m4322136j0'
+            uci set pon.main.operator_id='CMCC'
+            uci set pon.main.omci_tx_mode='5'
+            uci set pon.main.omci_ik_mode='1'
+            uci commit pon
+          fi
+
+          # ---------- 5. LAN 桥接口（lan1-lan4 + pon.47） ----------
+          dev=$(uci -q show network 2>/dev/null | sed -n "s/^network\.\([^.=]*\)\.name='br-lan'$/\1/p" | head -n1)
+          [ -n "$dev" ] || dev=cfg030f15
+          uci -q del network.$dev.vlan_filtering
+          uci -q del network.$dev.ports
+          uci -q add_list network.$dev.ports='lan1'
+          uci -q add_list network.$dev.ports='lan2'
+          uci -q add_list network.$dev.ports='lan3'
+          uci -q add_list network.$dev.ports='lan4'
+          uci -q add_list network.$dev.ports='pon.47'
+          uci commit network
+
+          # ---------- 6. root 密码 ----------
+          root_password="admin782400@"
+          if [ -n "$root_password" ]; then
+            (echo "$root_password"; sleep 1; echo "$root_password") | passwd > /dev/null
+          fi
+
+          # Web 端口已写入 uhttpd 配置，重启一次立即生效
+          [ -x /etc/init.d/uhttpd ] && /etc/init.d/uhttpd restart >/dev/null 2>&1
+          exit 0
+          EOS
+          sed -i "s|__DEVICE__|${DEVICE}|g" "$D/99-zwrt-custom"
           chmod 0755 "$D/99-zwrt-custom"
           echo "----- 99-zwrt-custom -----"
           cat "$D/99-zwrt-custom"
+          sh -n "$D/99-zwrt-custom" && echo "语法检查通过"
 
       - name: 更新并安装 feeds
         run: |
@@ -123,8 +210,8 @@ jobs:
             if grep -qx "CONFIG_PACKAGE_${p}=y" .config; then echo "OK   $p"; else echo "MISS $p"; bad=1; fi
           done
           grep -qx 'CONFIG_PACKAGE_luci-theme-design=y' .config && { echo "ERR  design 主题仍被选中"; bad=1; }
-          for p in $DROP; do
-            grep -qx "CONFIG_PACKAGE_${p}=y" .config && echo "WARN $p 仍被强制选中（依赖）"
+          for p in kmod-wireguard wireguard-tools luci-proto-wireguard luci-app-wireguard; do
+            grep -qx "CONFIG_PACKAGE_${p}=y" .config && { echo "ERR  $p 仍被选中（依赖链未断）"; bad=1; }
           done
           grep -qx "CONFIG_TARGET_zte_zx279133_DEVICE_${DEVICE}=y" .config || { echo "::error::机型 ${DEVICE} 未被保留"; exit 1; }
           echo "argon-config provide: $(grep -c 'Provides:.*luci-app-argon-config' tmp/.packageinfo || true)"
@@ -146,7 +233,7 @@ jobs:
           ls -lh "$OUT"
           cd "$OUT"
           : > SHA256SUMS.ci
-          while IFS= read -r f; do sha256sum "$f" >> SHA256SUMS.ci; done < <(find . -maxdepth 1 -type f \( -name '*sysupgrade.bin' -o -name '*.itb' \) | sort)
+          while IFS= read -r f; do sha256sum "$f" >> SHA256SUMS.ci; done < <(find . -maxdepth 1 -type f \( -name '*sysupgrade.bin' -o -name '*.itb' -o -name '*factory.bin' \) | sort)
           cat SHA256SUMS.ci
 
       - name: 发布到 Release
@@ -159,7 +246,7 @@ jobs:
           set -euo pipefail
           OUT=bin/targets/zte/zx279133
           tag="custom-${DEVICE}-${BRANCH}"
-          mapfile -t files < <(find "$OUT" -maxdepth 1 -type f \( -name '*sysupgrade.bin' -o -name '*.itb' -o -name 'SHA256SUMS.ci' -o -name 'sha256sums' \) | sort)
+          mapfile -t files < <(find "$OUT" -maxdepth 1 -type f \( -name '*sysupgrade.bin' -o -name '*.itb' -o -name '*factory.bin' -o -name 'SHA256SUMS.ci' -o -name 'sha256sums' \) | sort)
           echo "发布 ${#files[@]} 个文件到 ${tag}"
           printf '  %s\n' "${files[@]}"
           notes=$(mktemp)
@@ -171,6 +258,7 @@ jobs:
             echo "- 主题: argon（已移除 design）"
             echo "- 已移除: wireguard 相关软件包"
             echo "- 管理地址: http://172.11.11.1:8011"
+            echo "- 首次启动默认值: root 密码 / 定时重启 00:11 / CPU 1.4GHz performance / PON 认证 / LAN 桥接口 lan1-4 + pon.47"
             echo
             echo '```'
             cat "$OUT/SHA256SUMS.ci"
@@ -190,4 +278,5 @@ jobs:
           path: |
             bin/targets/zte/zx279133/**/*sysupgrade.bin
             bin/targets/zte/zx279133/**/*.itb
+            bin/targets/zte/zx279133/**/*factory.bin
           if-no-files-found: ignore
